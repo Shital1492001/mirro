@@ -1,0 +1,26 @@
+{
+  "name": "mirro",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "tsx index.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shital1492001/mirro.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/Shital1492001/mirro/issues"
+  },
+  "homepage": "https://github.com/Shital1492001/mirro#readme",
+  "dependencies": {
+    "@hocuspocus/server": "^3.4.4",
+    "tsx": "^4.23.16"
+  }
+}
