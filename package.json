@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "tsx index.ts"
+    "start": "tsx --env-file=.env index.ts"
   },
   "repository": {
     "type": "git",
@@ -21,6 +21,8 @@
   "homepage": "https://github.com/Shital1492001/mirro#readme",
   "dependencies": {
     "@hocuspocus/server": "^3.4.4",
-    "tsx": "^4.23.16"
+    "pg": "^8.23.1",
+    "tsx": "^4.23.16",
+    "yjs": "^13.6.33"
   }
 }
