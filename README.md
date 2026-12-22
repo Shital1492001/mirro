@@ -1,14 +1,18 @@
-# mirro
+**# Mirro**
 
 
 
-\## AI usage log
+**Realtime collaborative whiteboard with an AI facilitator.**
 
 
 
-| Date | AI tool | What I used it for | What I did |
+**## AI usage log**
 
-|---|---|---|---|
 
-| 21 Dec | Claude | Code and steps for Yjs/Hocuspocus sync and Postgres persistence | Ran it locally and tested sync and reload |
+
+**| Date | AI tool | What I used it for | What I did |**
+
+**|---|---|---|---|**
+
+**| 21 Dec | Claude | Code and steps for Yjs/Hocuspocus sync and Postgres persistence | Ran it locally and tested sync and reload |**
 
