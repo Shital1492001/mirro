@@ -1,4 +1,6 @@
-import { Server } from "@hocuspocus/server";
+import { Hocuspocus } from "@hocuspocus/server";
+import express from "express";
+import expressWs from "express-ws";
 import pg from "pg";
 import * as Y from "yjs";
 
@@ -10,9 +12,7 @@ await db.query(`CREATE TABLE IF NOT EXISTS board_updates (
   data BYTEA NOT NULL
 )`);
 
-const server = new Server({
-  port: Number(process.env.PORT) || 1234,
-
+const hocuspocus = new Hocuspocus({
   async onLoadDocument({ documentName, document }) {
     const { rows } = await db.query(
       "SELECT data FROM board_updates WHERE board_id = $1 ORDER BY id",
@@ -29,4 +29,16 @@ const server = new Server({
   },
 });
 
-server.listen();
+const { app } = expressWs(express());
+app.use(express.json());
+
+app.get("/health", (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.ws("/collab", (ws, req) => {
+  hocuspocus.handleConnection(ws, req);
+});
+
+const port = Number(process.env.PORT) || 1234;
+app.listen(port, () => console.log(`Server running on port ${port}`));

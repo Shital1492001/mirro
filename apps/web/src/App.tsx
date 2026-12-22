@@ -10,7 +10,7 @@ export default function App() {
 
   useEffect(() => {
     const provider = new HocuspocusProvider({
-      url: "ws://localhost:1234",
+      url: "ws://localhost:1234/collab",
       name: "demo-board",
       document: doc,
     });
