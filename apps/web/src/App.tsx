@@ -11,7 +11,8 @@ export default function App() {
   useEffect(() => {
     const provider = new HocuspocusProvider({
       url: "ws://localhost:1234/collab",
-      name: "demo-board",
+      name: new URLSearchParams(location.search).get("board") ?? "",
+      token: new URLSearchParams(location.search).get("token") ?? "",
       document: doc,
     });
     const update = () => setCount(objects.size);

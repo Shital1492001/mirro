@@ -41,6 +41,15 @@ await db.query(`CREATE TABLE IF NOT EXISTS board_members (
 const JWT_SECRET = process.env.JWT_SECRET!;
 
 const hocuspocus = new Hocuspocus({
+async onAuthenticate({ token, documentName, connectionConfig }) {
+    const userId = userIdFromToken(token);
+    if (!userId) throw new Error("login required");
+    const role = await getRole(documentName, userId);
+    if (!role) throw new Error("no access to this board");
+    if (RANK[role] < RANK.editor) connectionConfig.readOnly = true;
+    return { userId, role };
+  },
+
   async onLoadDocument({ documentName, document }) {
     const { rows } = await db.query(
       "SELECT data FROM board_updates WHERE board_id = $1 ORDER BY id",
@@ -95,6 +104,7 @@ function requireRole(min: Role) {
     next();
   };
 }
+
 
 const { app } = expressWs(express());
 app.use(express.json());
