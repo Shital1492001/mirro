@@ -5,6 +5,10 @@ import pg from "pg";
 import * as Y from "yjs";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import type { Request, Response, NextFunction } from "express";
+
+type Role = "owner" | "editor" | "commenter" | "viewer";
+const RANK: Record<Role, number> = { viewer: 1, commenter: 2, editor: 3, owner: 4 };
 
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 
@@ -19,6 +23,19 @@ await db.query(`CREATE TABLE IF NOT EXISTS users (
   email TEXT UNIQUE NOT NULL,
   name TEXT NOT NULL,
   password_hash TEXT NOT NULL
+)`);
+
+await db.query(`CREATE TABLE IF NOT EXISTS boards (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  owner_id BIGINT NOT NULL REFERENCES users(id)
+)`);
+
+await db.query(`CREATE TABLE IF NOT EXISTS board_members (
+  board_id TEXT NOT NULL REFERENCES boards(id),
+  user_id BIGINT NOT NULL REFERENCES users(id),
+  role TEXT NOT NULL CHECK (role IN ('owner','editor','commenter','viewer')),
+  PRIMARY KEY (board_id, user_id)
 )`);
 
 const JWT_SECRET = process.env.JWT_SECRET!;
@@ -39,6 +56,45 @@ const hocuspocus = new Hocuspocus({
     );
   },
 });
+
+function userIdFromToken(token: string): string | null {
+  try {
+    const payload = jwt.verify(token, JWT_SECRET) as { userId: string };
+    return String(payload.userId);
+  } catch {
+    return null;
+  }
+}
+
+function bearer(req: Request): string {
+  const h = req.headers.authorization ?? "";
+  return h.startsWith("Bearer ") ? h.slice(7) : "";
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const userId = userIdFromToken(bearer(req));
+  if (!userId) return res.status(401).json({ error: "login required" });
+  (req as any).userId = userId;
+  next();
+}
+
+async function getRole(boardId: string, userId: string): Promise<Role | null> {
+  const { rows } = await db.query(
+    "SELECT role FROM board_members WHERE board_id = $1 AND user_id = $2",
+    [boardId, userId],
+  );
+  return rows[0]?.role ?? null;
+}
+
+function requireRole(min: Role) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const role = await getRole(String(req.params.boardId), (req as any).userId);
+    if (!role) return res.status(403).json({ error: "no access to this board" });
+    if (RANK[role] < RANK[min]) return res.status(403).json({ error: `needs ${min} role` });
+    (req as any).role = role;
+    next();
+  };
+}
 
 const { app } = expressWs(express());
 app.use(express.json());
@@ -77,6 +133,33 @@ app.post("/api/auth/login", async (req, res) => {
   }
   const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "7d" });
   res.json({ token, name: user.name });
+});
+
+app.post("/api/boards", requireAuth, async (req, res) => {
+  const userId = (req as any).userId;
+  const id = crypto.randomUUID();
+  const name = String(req.body?.name ?? "Untitled board");
+  await db.query("INSERT INTO boards (id, name, owner_id) VALUES ($1, $2, $3)", [id, name, userId]);
+  await db.query("INSERT INTO board_members (board_id, user_id, role) VALUES ($1, $2, 'owner')", [id, userId]);
+  res.json({ id, name });
+});
+
+app.get("/api/boards", requireAuth, async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT b.id, b.name, m.role FROM boards b
+     JOIN board_members m ON m.board_id = b.id WHERE m.user_id = $1`,
+    [(req as any).userId],
+  );
+  res.json({ boards: rows });
+});
+
+// temporary: proves role checks work
+app.get("/api/boards/:boardId/whoami", requireAuth, requireRole("viewer"), (req, res) => {
+  res.json({ role: (req as any).role });
+});
+
+app.post("/api/boards/:boardId/test-write", requireAuth, requireRole("editor"), (_req, res) => {
+  res.json({ ok: true });
 });
 
 app.ws("/collab", (ws, req) => {
