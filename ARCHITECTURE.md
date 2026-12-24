@@ -15,7 +15,8 @@ Mirro is a realtime collaborative whiteboard. Many users edit one board at once,
  |  - auth: bcrypt + JWT                     |
  |  - roles checked from the database        |
  |  - Yjs sync over WebSocket                |
- |  - REST endpoints edit the same Y.Doc     |
+ |  - REST object endpoints edit the same    |
+ |    live Y.Doc (openDirectConnection)      |
  +-------------------------------------------+
      |
      v
@@ -50,6 +51,12 @@ Yjs document (one per board):
 Each change is a small Yjs update. The server stores every update in `board_updates` and applies them all in order when a board is opened. Yjs merges updates from different users in any order and gets the same result, so there are no lost edits.
 
 Each object is its own Y.Map, so two users changing different fields of the same object do not overwrite each other. If two users change the same field, Yjs picks one deterministically, and every client sees the same winner.
+
+## REST object endpoints and test hooks
+
+- `GET/POST /api/boards/:id/objects` and `PATCH /api/boards/:id/objects/:objectId` read and write the board.
+- They do not touch the database directly. The server opens the live document with `openDirectConnection` and changes it inside `transact`. This is a normal Yjs update: it is sent to every connected browser and saved in `board_updates`.
+- `POST /api/eval/session` creates a board with four users (owner, editor, commenter, viewer) and returns their tokens. It exists only when `ENABLE_EVAL=true`.
 
 ## Trade-offs
 
