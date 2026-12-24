@@ -176,5 +176,87 @@ app.ws("/collab", (ws, req) => {
   hocuspocus.handleConnection(ws, req);
 });
 
+const OBJECT_TYPES = ["sticky", "rect", "ellipse", "text", "connector", "frame"];
+
+async function withObjects<T>(
+  boardId: string,
+  fn: (objects: Y.Map<Y.Map<unknown>>) => T,
+): Promise<T> {
+  const conn = await hocuspocus.openDirectConnection(boardId, {});
+  try {
+    let result!: T;
+    await conn.transact((doc) => {
+      result = fn(doc.getMap("objects") as Y.Map<Y.Map<unknown>>);
+    });
+    return result;
+  } finally {
+    await conn.disconnect();
+  }
+}
+
+app.get("/api/boards/:boardId/objects", requireAuth, requireRole("viewer"), async (req, res) => {
+  const list = await withObjects(String(req.params.boardId), (objects) => {
+    const out: unknown[] = [];
+    objects.forEach((obj, id) => out.push({ id, ...obj.toJSON() }));
+    return out;
+  });
+  res.json({ objects: list });
+});
+
+app.post("/api/boards/:boardId/objects", requireAuth, requireRole("editor"), async (req, res) => {
+  const body = req.body ?? {};
+  if (!OBJECT_TYPES.includes(body.type)) {
+    return res.status(400).json({ error: "invalid type" });
+  }
+  const id = crypto.randomUUID();
+  await withObjects(String(req.params.boardId), (objects) => {
+    const obj = new Y.Map<unknown>();
+    for (const [k, v] of Object.entries(body)) if (k !== "id") obj.set(k, v);
+    objects.set(id, obj);
+  });
+  res.json({ id });
+});
+
+app.patch("/api/boards/:boardId/objects/:id", requireAuth, requireRole("editor"), async (req, res) => {
+  const body = req.body ?? {};
+  const found = await withObjects(String(req.params.boardId), (objects) => {
+    const obj = objects.get(String(req.params.id));
+    if (!obj) return false;
+    for (const [k, v] of Object.entries(body)) if (k !== "id") obj.set(k, v);
+    return true;
+  });
+  if (!found) return res.status(404).json({ error: "object not found" });
+  res.json({ ok: true });
+});
+
+if (process.env.ENABLE_EVAL === "true") {
+  app.post("/api/eval/session", async (_req, res) => {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const roles: Role[] = ["owner", "editor", "commenter", "viewer"];
+    const hash = await bcrypt.hash(crypto.randomUUID(), 4);
+    const boardId = crypto.randomUUID();
+    const tokens: Record<string, string> = {};
+    let ownerId = "";
+
+    for (const role of roles) {
+      const { rows } = await db.query(
+        "INSERT INTO users (email, name, password_hash) VALUES ($1, $2, $3) RETURNING id",
+        [`eval-${role}-${suffix}@example.com`, `Eval ${role}`, hash],
+      );
+      const userId = String(rows[0].id);
+      tokens[`${role}_token`] = jwt.sign({ userId }, JWT_SECRET, { expiresIn: "1d" });
+      if (role === "owner") {
+        ownerId = userId;
+        await db.query("INSERT INTO boards (id, name, owner_id) VALUES ($1, $2, $3)", [boardId, "Eval board", ownerId]);
+      }
+      await db.query(
+        "INSERT INTO board_members (board_id, user_id, role) VALUES ($1, $2, $3)",
+        [boardId, userId, role],
+      );
+    }
+    res.json({ board_id: boardId, ...tokens });
+  });
+}
+
 const port = Number(process.env.PORT) || 1234;
 app.listen(port, () => console.log(`Server running on port ${port}`));
