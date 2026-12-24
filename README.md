@@ -60,3 +60,4 @@ Local test accounts (created through `/api/auth/signup`):
 | 22 Dec | Claude | Code and steps for Express API, signup/login with bcrypt and JWT | Ran it locally and tested with curl |
 | 23 Dec | Claude | Code and steps for boards, roles and WebSocket permission checks | Ran locally, tested owner and viewer with two tokens |
 | 24 Dec | Claude | Code and steps for eval session and objects REST endpoints via Hocuspocus direct connection | Ran locally, tested with curl and watched the browser update live |
+| 24 Dec | Claude | Code and steps for Konva canvas with pan, zoom, drag, text edit | Ran locally, tested editor and viewer in two windows |
