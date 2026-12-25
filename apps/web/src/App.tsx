@@ -27,7 +27,7 @@ export default function App() {
 
   useEffect(() => {
     const provider = new HocuspocusProvider({
-      url: "ws://localhost:1234/collab",
+      url: import.meta.env.VITE_SYNC_URL ?? "ws://localhost:1234/collab",
       name: BOARD,
       token: TOKEN,
       document: doc,
