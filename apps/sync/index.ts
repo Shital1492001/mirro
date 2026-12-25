@@ -471,5 +471,104 @@ app.post("/api/boards/:boardId/ai/jobs/:jobId/undo", requireAuth, requireRole("e
   res.json({ removed });
 });
 
+async function runDiagram(boardId: string, jobId: string, prompt: string) {
+  await updateJob(jobId, "running", 10);
+  const result = await askGemini(
+    `Turn this request into a diagram: "${prompt}"\n` +
+      `Return JSON only: {"nodes":[{"id":"short_id","label":"short label","shape":"rect"|"ellipse"}],` +
+      `"edges":[{"from":"node id","to":"node id","label":"optional short label"}]}. ` +
+      `Use 3 to 12 nodes. Edges must use existing node ids.`,
+  );
+
+  await updateJob(jobId, "running", 60);
+  const nodes: { id: string; label: string; shape?: string }[] = (
+    Array.isArray(result.nodes) ? result.nodes : []
+  )
+    .filter((n: any) => n && typeof n.id === "string" && n.label)
+    .slice(0, 15);
+  if (nodes.length < 2) throw new Error("AI returned no usable diagram");
+  const known = new Set(nodes.map((n) => n.id));
+  const edges: { from: string; to: string; label?: string }[] = (
+    Array.isArray(result.edges) ? result.edges : []
+  )
+    .filter((e: any) => known.has(e?.from) && known.has(e?.to) && e.from !== e.to)
+    .slice(0, 30);
+
+  // layers: nodes with no incoming edge start at 0, others follow their parents
+  const layer = new Map<string, number>();
+  const hasIncoming = new Set(edges.map((e) => e.to));
+  const queue = nodes.filter((n) => !hasIncoming.has(n.id)).map((n) => n.id);
+  if (!queue.length) queue.push(nodes[0].id);
+  queue.forEach((id) => layer.set(id, 0));
+  for (let i = 0; i < queue.length; i++) {
+    for (const e of edges) {
+      if (e.from === queue[i] && !layer.has(e.to)) {
+        layer.set(e.to, layer.get(queue[i])! + 1);
+        queue.push(e.to);
+      }
+    }
+  }
+  nodes.forEach((n) => {
+    if (!layer.has(n.id)) layer.set(n.id, 0);
+  });
+
+  await withObjects(boardId, (objects) => {
+    let minX = Infinity;
+    let maxY = 0;
+    objects.forEach((o) => {
+      minX = Math.min(minX, Number(o.get("x") ?? 0));
+      maxY = Math.max(maxY, Number(o.get("y") ?? 0) + Number(o.get("h") ?? 0));
+    });
+    if (!isFinite(minX)) minX = 0;
+    const rows = new Map<number, number>();
+    const objId = new Map<string, string>();
+    for (const n of nodes) {
+      const l = layer.get(n.id)!;
+      const row = rows.get(l) ?? 0;
+      rows.set(l, row + 1);
+      const m = new Y.Map<unknown>();
+      m.set("type", n.shape === "ellipse" ? "ellipse" : "rect");
+      m.set("x", minX + l * 240);
+      m.set("y", maxY + 80 + row * 150);
+      m.set("w", 160);
+      m.set("h", 90);
+      m.set("text", String(n.label).slice(0, 60));
+      m.set("aiJob", jobId);
+      const id = crypto.randomUUID();
+      objects.set(id, m);
+      objId.set(n.id, id);
+    }
+    for (const e of edges) {
+      const c = new Y.Map<unknown>();
+      c.set("type", "connector");
+      c.set("x", 0);
+      c.set("y", 0);
+      c.set("w", 0);
+      c.set("h", 0);
+      c.set("from", objId.get(e.from));
+      c.set("to", objId.get(e.to));
+      c.set("text", String(e.label ?? "").slice(0, 40));
+      c.set("aiJob", jobId);
+      objects.set(crypto.randomUUID(), c);
+    }
+  });
+  await updateJob(jobId, "done", 100);
+}
+
+app.post("/api/boards/:boardId/ai/diagram", requireAuth, requireRole("editor"), async (req, res) => {
+  const prompt = String(req.body?.prompt ?? "").trim().slice(0, 500);
+  if (!prompt) return res.status(400).json({ error: "prompt required" });
+  const boardId = String(req.params.boardId);
+  const jobId = crypto.randomUUID();
+  await db.query(
+    "INSERT INTO ai_jobs (id, board_id, kind, status, progress) VALUES ($1, $2, 'diagram', 'queued', 0)",
+    [jobId, boardId],
+  );
+  res.json({ job_id: jobId });
+  setImmediate(() => {
+    runDiagram(boardId, jobId, prompt).catch((e) => updateJob(jobId, "failed", 0, String(e.message ?? e)));
+  });
+});
+
 const port = Number(process.env.PORT) || 1234;
 app.listen(port, () => console.log(`Server running on port ${port}`));

@@ -1,9 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import { HocuspocusProvider } from "@hocuspocus/provider";
-import { Stage, Layer, Rect, Ellipse, Text, Group, Circle } from "react-konva";
+import { Stage, Layer, Rect, Ellipse, Text, Group, Circle, Arrow } from "react-konva";
 
-type Obj = { id: string; type: string; x: number; y: number; w: number; h: number; text?: string };
+type Obj = {
+  id: string;
+  type: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text?: string;
+  from?: string;
+  to?: string;
+};
 type Cursor = { id: number; name: string; color: string; x: number; y: number };
 type Job = { kind: string; status: string; progress: number; error?: string | null };
 
@@ -14,6 +24,17 @@ const COLORS = ["#e63946", "#2a9d8f", "#6a4c93", "#f77f00", "#1d3557", "#d62828"
 const SYNC_URL: string = import.meta.env.VITE_SYNC_URL ?? "ws://localhost:1234/collab";
 const API = SYNC_URL.replace(/^ws/, "http").replace(/\/collab$/, "");
 const authHeaders = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
+
+// point where the line from the centre of `o` towards (tx, ty) leaves its box
+function edgePoint(o: Obj, tx: number, ty: number) {
+  const cx = o.x + o.w / 2;
+  const cy = o.y + o.h / 2;
+  const dx = tx - cx;
+  const dy = ty - cy;
+  if (dx === 0 && dy === 0) return { x: cx, y: cy };
+  const k = Math.min((o.w / 2) / (Math.abs(dx) || 1e-9), (o.h / 2) / (Math.abs(dy) || 1e-9));
+  return { x: cx + dx * k, y: cy + dy * k };
+}
 
 export default function App() {
   const doc = useRef(new Y.Doc()).current;
@@ -92,10 +113,18 @@ export default function App() {
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [readOnly, selected]);
+  }, [readOnly, selected, objs]);
 
   const deleteSelected = () => {
-    doc.transact(() => selected.forEach((id) => objectsMap.delete(id)));
+    doc.transact(() => {
+      selected.forEach((id) => objectsMap.delete(id));
+      // connectors attached to a deleted shape go with it
+      objs.forEach((o) => {
+        if (o.type === "connector" && (selected.includes(o.from ?? "") || selected.includes(o.to ?? ""))) {
+          objectsMap.delete(o.id);
+        }
+      });
+    });
     setSelected([]);
   };
 
@@ -109,6 +138,25 @@ export default function App() {
     m.set("w", 120);
     m.set("h", 120);
     m.set("text", type === "sticky" ? "New note" : "");
+    objectsMap.set(crypto.randomUUID(), m);
+  };
+
+  const shapesSelected = selected.filter((id) => {
+    const o = objs.find((x) => x.id === id);
+    return o && o.type !== "connector" && o.type !== "frame";
+  });
+
+  const connect = () => {
+    if (shapesSelected.length !== 2) return;
+    const m = new Y.Map<unknown>();
+    m.set("type", "connector");
+    m.set("x", 0);
+    m.set("y", 0);
+    m.set("w", 0);
+    m.set("h", 0);
+    m.set("from", shapesSelected[0]);
+    m.set("to", shapesSelected[1]);
+    m.set("text", "");
     objectsMap.set(crypto.randomUUID(), m);
   };
 
@@ -136,18 +184,23 @@ export default function App() {
     if (t !== null) objectsMap.get(o.id)?.set("text", t);
   };
 
-  const runAi = async (kind: "summary" | "cluster") => {
+  const runAi = async (kind: "summary" | "cluster" | "diagram") => {
     const ids = selected.filter((id) => objs.find((o) => o.id === id)?.type === "sticky");
+    let prompt = "";
     if (kind === "cluster" && ids.length < 2) {
       setJob({ kind, status: "failed", progress: 0, error: "Shift+click 2 or more sticky notes first" });
       return;
+    }
+    if (kind === "diagram") {
+      prompt = window.prompt("Describe the diagram", "draw the architecture of a URL shortener") ?? "";
+      if (!prompt.trim()) return;
     }
     setJob({ kind, status: "queued", progress: 0 });
     try {
       const r = await fetch(`${API}/api/boards/${BOARD}/ai/${kind}`, {
         method: "POST",
         headers: authHeaders,
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({ ids, prompt }),
       });
       const body = await r.json();
       if (!r.ok) throw new Error(body.error ?? "request failed");
@@ -191,7 +244,11 @@ export default function App() {
     if (p) providerRef.current?.setAwarenessField("cursor", { x: p.x, y: p.y });
   };
 
-  const ordered = [...objs].sort((a, b) => (a.type === "frame" ? 0 : 1) - (b.type === "frame" ? 0 : 1));
+  const byId = new Map(objs.map((o) => [o.id, o]));
+  const connectors = objs.filter((o) => o.type === "connector");
+  const shapes = objs
+    .filter((o) => o.type !== "connector")
+    .sort((a, b) => (a.type === "frame" ? 0 : 1) - (b.type === "frame" ? 0 : 1));
   const busy = job?.status === "queued" || job?.status === "running";
 
   return (
@@ -200,12 +257,14 @@ export default function App() {
         <button disabled={readOnly} onClick={() => add("sticky")}>Sticky</button>
         <button disabled={readOnly} onClick={() => add("rect")}>Rectangle</button>
         <button disabled={readOnly} onClick={() => add("ellipse")}>Ellipse</button>
+        <button disabled={readOnly || shapesSelected.length !== 2} onClick={connect}>Connect</button>
         <button disabled={readOnly} onClick={() => undoRef.current?.undo()}>Undo</button>
         <button disabled={readOnly} onClick={() => undoRef.current?.redo()}>Redo</button>
         <button disabled={readOnly || !selected.length} onClick={deleteSelected}>Delete</button>
         <span>|</span>
         <button disabled={readOnly || busy} onClick={() => runAi("summary")}>AI: Summary</button>
         <button disabled={readOnly || busy} onClick={() => runAi("cluster")}>AI: Cluster selected</button>
+        <button disabled={readOnly || busy} onClick={() => runAi("diagram")}>AI: Diagram</button>
         <button disabled={readOnly || !lastJob} onClick={undoAi}>Undo AI</button>
         {job && (
           <span>
@@ -237,7 +296,7 @@ export default function App() {
         style={{ background: "#f5f5f5" }}
       >
         <Layer>
-          {ordered.map((o) => {
+          {shapes.map((o) => {
             const sel = selected.includes(o.id);
             const stroke = sel ? "#1971c2" : "#333";
             const strokeWidth = sel ? 3 : 1;
@@ -291,6 +350,30 @@ export default function App() {
                     onDragEnd={(e) => { e.cancelBubble = true; }}
                   />
                 )}
+              </Group>
+            );
+          })}
+          {connectors.map((c) => {
+            const a = byId.get(c.from ?? "");
+            const b = byId.get(c.to ?? "");
+            if (!a || !b) return null;
+            const p1 = edgePoint(a, b.x + b.w / 2, b.y + b.h / 2);
+            const p2 = edgePoint(b, a.x + a.w / 2, a.y + a.h / 2);
+            const sel = selected.includes(c.id);
+            return (
+              <Group key={c.id} onMouseDown={() => setSelected([c.id])}>
+                <Arrow
+                  points={[p1.x, p1.y, p2.x, p2.y]}
+                  stroke={sel ? "#1971c2" : "#444"}
+                  fill={sel ? "#1971c2" : "#444"}
+                  strokeWidth={sel ? 3 : 2}
+                  pointerLength={10}
+                  pointerWidth={10}
+                  hitStrokeWidth={14}
+                />
+                {c.text ? (
+                  <Text x={(p1.x + p2.x) / 2 - 40} y={(p1.y + p2.y) / 2 - 18} width={80} align="center" text={c.text} fontSize={12} fill="#222" />
+                ) : null}
               </Group>
             );
           })}
