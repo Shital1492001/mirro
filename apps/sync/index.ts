@@ -6,6 +6,7 @@ import * as Y from "yjs";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import type { Request, Response, NextFunction } from "express";
+import cors from "cors";
 
 type Role = "owner" | "editor" | "commenter" | "viewer";
 const RANK: Record<Role, number> = { viewer: 1, commenter: 2, editor: 3, owner: 4 };
@@ -107,6 +108,7 @@ function requireRole(min: Role) {
 
 
 const { app } = expressWs(express());
+app.use(cors());
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
@@ -267,6 +269,8 @@ await db.query(`CREATE TABLE IF NOT EXISTS ai_jobs (
   error TEXT
 )`);
 
+await db.query("ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS undo_data JSONB");
+
 const GEMINI_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
 
@@ -358,9 +362,105 @@ app.get("/api/boards/:boardId/ai/jobs/:jobId", requireAuth, requireRole("viewer"
   res.json(rows[0]);
 });
 
+async function runCluster(boardId: string, jobId: string, ids: string[]) {
+  await updateJob(jobId, "running", 10);
+  const notes = await withObjects(boardId, (objects) => {
+    const out: { id: string; text: string }[] = [];
+    for (const id of ids) {
+      const o = objects.get(id);
+      if (o && o.get("type") === "sticky") out.push({ id, text: String(o.get("text") ?? "") });
+    }
+    return out;
+  });
+  if (notes.length < 2) throw new Error("select at least 2 sticky notes");
+
+  await updateJob(jobId, "running", 30);
+  const result = await askGemini(
+    `Group these whiteboard sticky notes into 2 to 6 themes. Notes: ${JSON.stringify(
+      notes.map((n, i) => ({ i, text: n.text })),
+    )}\nReturn JSON only: {"themes":[{"label":"short theme name","notes":[note indexes]}]}. ` +
+      `Every note index must appear in exactly one theme.`,
+  );
+
+  await updateJob(jobId, "running", 70);
+  const used = new Set<number>();
+  const themes: { label: string; ids: string[] }[] = [];
+  for (const t of Array.isArray(result.themes) ? result.themes : []) {
+    const tids: string[] = [];
+    for (const i of Array.isArray(t.notes) ? t.notes : []) {
+      if (Number.isInteger(i) && notes[i] && !used.has(i)) {
+        used.add(i);
+        tids.push(notes[i].id);
+      }
+    }
+    if (tids.length) themes.push({ label: String(t.label ?? "Theme").slice(0, 60), ids: tids });
+  }
+  const rest = notes.filter((_, i) => !used.has(i)).map((n) => n.id);
+  if (rest.length) themes.push({ label: "Other", ids: rest });
+
+  const moved: Record<string, { x: number; y: number }> = {};
+  await withObjects(boardId, (objects) => {
+    let minX = Infinity;
+    let maxY = 0;
+    objects.forEach((o) => {
+      minX = Math.min(minX, Number(o.get("x") ?? 0));
+      maxY = Math.max(maxY, Number(o.get("y") ?? 0) + Number(o.get("h") ?? 0));
+    });
+    if (!isFinite(minX)) minX = 0;
+    const top = maxY + 80;
+    themes.forEach((theme, col) => {
+      const fx = minX + col * 240;
+      const frame = new Y.Map<unknown>();
+      frame.set("type", "frame");
+      frame.set("x", fx);
+      frame.set("y", top);
+      frame.set("w", 200);
+      frame.set("h", 60 + theme.ids.length * 140);
+      frame.set("text", theme.label);
+      frame.set("aiJob", jobId);
+      objects.set(crypto.randomUUID(), frame);
+      theme.ids.forEach((id, k) => {
+        const o = objects.get(id);
+        if (!o) return;
+        moved[id] = { x: Number(o.get("x") ?? 0), y: Number(o.get("y") ?? 0) };
+        o.set("x", fx + 40);
+        o.set("y", top + 50 + k * 140);
+      });
+    });
+  });
+  await db.query("UPDATE ai_jobs SET undo_data = $2 WHERE id = $1", [jobId, JSON.stringify({ moved })]);
+  await updateJob(jobId, "done", 100);
+}
+
+app.post("/api/boards/:boardId/ai/cluster", requireAuth, requireRole("editor"), async (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+  if (ids.length < 2) return res.status(400).json({ error: "select at least 2 sticky notes" });
+  const boardId = String(req.params.boardId);
+  const jobId = crypto.randomUUID();
+  await db.query(
+    "INSERT INTO ai_jobs (id, board_id, kind, status, progress) VALUES ($1, $2, 'cluster', 'queued', 0)",
+    [jobId, boardId],
+  );
+  res.json({ job_id: jobId });
+  setImmediate(() => {
+    runCluster(boardId, jobId, ids).catch((e) => updateJob(jobId, "failed", 0, String(e.message ?? e)));
+  });
+});
+
 app.post("/api/boards/:boardId/ai/jobs/:jobId/undo", requireAuth, requireRole("editor"), async (req, res) => {
+  const boardId = String(req.params.boardId);
   const jobId = String(req.params.jobId);
-  const removed = await withObjects(String(req.params.boardId), (objects) => {
+  const { rows } = await db.query("SELECT undo_data FROM ai_jobs WHERE id = $1 AND board_id = $2", [jobId, boardId]);
+  if (!rows[0]) return res.status(404).json({ error: "job not found" });
+  const moved: Record<string, { x: number; y: number }> = rows[0].undo_data?.moved ?? {};
+  const removed = await withObjects(boardId, (objects) => {
+    for (const [id, pos] of Object.entries(moved)) {
+      const o = objects.get(id);
+      if (o) {
+        o.set("x", pos.x);
+        o.set("y", pos.y);
+      }
+    }
     const ids: string[] = [];
     objects.forEach((o, id) => {
       if (o.get("aiJob") === jobId) ids.push(id);

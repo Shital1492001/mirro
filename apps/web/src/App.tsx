@@ -5,11 +5,15 @@ import { Stage, Layer, Rect, Ellipse, Text, Group, Circle } from "react-konva";
 
 type Obj = { id: string; type: string; x: number; y: number; w: number; h: number; text?: string };
 type Cursor = { id: number; name: string; color: string; x: number; y: number };
+type Job = { kind: string; status: string; progress: number; error?: string | null };
 
 const params = new URLSearchParams(location.search);
 const BOARD = params.get("board") ?? "";
 const TOKEN = params.get("token") ?? "";
 const COLORS = ["#e63946", "#2a9d8f", "#6a4c93", "#f77f00", "#1d3557", "#d62828"];
+const SYNC_URL: string = import.meta.env.VITE_SYNC_URL ?? "ws://localhost:1234/collab";
+const API = SYNC_URL.replace(/^ws/, "http").replace(/\/collab$/, "");
+const authHeaders = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
 
 export default function App() {
   const doc = useRef(new Y.Doc()).current;
@@ -20,24 +24,23 @@ export default function App() {
   const [objs, setObjs] = useState<Obj[]>([]);
   const [status, setStatus] = useState("connecting");
   const [readOnly, setReadOnly] = useState(true);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
   const [cursors, setCursors] = useState<Cursor[]>([]);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
   const [size, setSize] = useState({ w: innerWidth, h: innerHeight - 40 });
+  const [job, setJob] = useState<Job | null>(null);
+  const [lastJob, setLastJob] = useState<string | null>(null);
 
   useEffect(() => {
     const provider = new HocuspocusProvider({
-      url: import.meta.env.VITE_SYNC_URL ?? "ws://localhost:1234/collab",
+      url: SYNC_URL,
       name: BOARD,
       token: TOKEN,
       document: doc,
       onStatus: ({ status }) => setStatus(status),
-      onAuthenticated: (d: any) =>
-        setReadOnly((d.authorizedScope ?? d.scope) === "readonly"),
+      onAuthenticated: (d: any) => setReadOnly((d.authorizedScope ?? d.scope) === "readonly"),
     });
     providerRef.current = provider;
-
-    // undo/redo: only this user's own edits are tracked
     undoRef.current = new Y.UndoManager(objectsMap);
 
     const sync = () => {
@@ -48,21 +51,19 @@ export default function App() {
     objectsMap.observeDeep(sync);
     sync();
 
-    // live cursors through Yjs awareness
     const aw: any = provider.awareness;
     if (aw) {
       aw.setLocalStateField("user", {
         name: "User " + (doc.clientID % 1000),
         color: COLORS[doc.clientID % COLORS.length],
       });
-      const onAw = () => {
+      aw.on("change", () => {
         const list: Cursor[] = [];
         aw.getStates().forEach((s: any, id: number) => {
           if (id !== doc.clientID && s.user && s.cursor) list.push({ id, ...s.user, ...s.cursor });
         });
         setCursors(list);
-      };
-      aw.on("change", onAw);
+      });
     }
 
     const onResize = () => setSize({ w: innerWidth, h: innerHeight - 40 });
@@ -75,7 +76,6 @@ export default function App() {
     };
   }, []);
 
-  // keyboard: undo, redo, delete
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (readOnly) return;
@@ -86,14 +86,18 @@ export default function App() {
       } else if (mod && e.key.toLowerCase() === "y") {
         e.preventDefault();
         undoRef.current?.redo();
-      } else if ((e.key === "Delete" || e.key === "Backspace") && selected) {
-        objectsMap.delete(selected);
-        setSelected(null);
+      } else if ((e.key === "Delete" || e.key === "Backspace") && selected.length) {
+        deleteSelected();
       }
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
   }, [readOnly, selected]);
+
+  const deleteSelected = () => {
+    doc.transact(() => selected.forEach((id) => objectsMap.delete(id)));
+    setSelected([]);
+  };
 
   const add = (type: string) => {
     const m = new Y.Map<unknown>();
@@ -132,6 +136,45 @@ export default function App() {
     if (t !== null) objectsMap.get(o.id)?.set("text", t);
   };
 
+  const runAi = async (kind: "summary" | "cluster") => {
+    const ids = selected.filter((id) => objs.find((o) => o.id === id)?.type === "sticky");
+    if (kind === "cluster" && ids.length < 2) {
+      setJob({ kind, status: "failed", progress: 0, error: "Shift+click 2 or more sticky notes first" });
+      return;
+    }
+    setJob({ kind, status: "queued", progress: 0 });
+    try {
+      const r = await fetch(`${API}/api/boards/${BOARD}/ai/${kind}`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ ids }),
+      });
+      const body = await r.json();
+      if (!r.ok) throw new Error(body.error ?? "request failed");
+      const jobId: string = body.job_id;
+      for (let i = 0; i < 120; i++) {
+        await new Promise((res) => setTimeout(res, 1000));
+        const s = await fetch(`${API}/api/boards/${BOARD}/ai/jobs/${jobId}`, { headers: authHeaders });
+        const j: Job = await s.json();
+        setJob(j);
+        if (j.status === "done") {
+          setLastJob(jobId);
+          return;
+        }
+        if (j.status === "failed") return;
+      }
+    } catch (e: any) {
+      setJob({ kind, status: "failed", progress: 0, error: String(e.message ?? e) });
+    }
+  };
+
+  const undoAi = async () => {
+    if (!lastJob) return;
+    await fetch(`${API}/api/boards/${BOARD}/ai/jobs/${lastJob}/undo`, { method: "POST", headers: authHeaders });
+    setLastJob(null);
+    setJob(null);
+  };
+
   const onWheel = (e: any) => {
     e.evt.preventDefault();
     const stage = e.target.getStage();
@@ -148,17 +191,29 @@ export default function App() {
     if (p) providerRef.current?.setAwarenessField("cursor", { x: p.x, y: p.y });
   };
 
+  const ordered = [...objs].sort((a, b) => (a.type === "frame" ? 0 : 1) - (b.type === "frame" ? 0 : 1));
+  const busy = job?.status === "queued" || job?.status === "running";
+
   return (
     <div>
-      <div style={{ height: 40, display: "flex", gap: 8, alignItems: "center", padding: "0 8px" }}>
+      <div style={{ height: 40, display: "flex", gap: 8, alignItems: "center", padding: "0 8px", overflowX: "auto", whiteSpace: "nowrap" }}>
         <button disabled={readOnly} onClick={() => add("sticky")}>Sticky</button>
         <button disabled={readOnly} onClick={() => add("rect")}>Rectangle</button>
         <button disabled={readOnly} onClick={() => add("ellipse")}>Ellipse</button>
         <button disabled={readOnly} onClick={() => undoRef.current?.undo()}>Undo</button>
         <button disabled={readOnly} onClick={() => undoRef.current?.redo()}>Redo</button>
-        <button disabled={readOnly || !selected} onClick={() => { objectsMap.delete(selected!); setSelected(null); }}>
-          Delete
-        </button>
+        <button disabled={readOnly || !selected.length} onClick={deleteSelected}>Delete</button>
+        <span>|</span>
+        <button disabled={readOnly || busy} onClick={() => runAi("summary")}>AI: Summary</button>
+        <button disabled={readOnly || busy} onClick={() => runAi("cluster")}>AI: Cluster selected</button>
+        <button disabled={readOnly || !lastJob} onClick={undoAi}>Undo AI</button>
+        {job && (
+          <span>
+            AI {job.kind}: {job.status}
+            {job.status === "running" ? ` ${job.progress}%` : ""}
+            {job.error ? ` (${job.error})` : ""}
+          </span>
+        )}
         <span>
           {status} · {objs.length} objects · {readOnly ? "read-only" : "can edit"}
         </span>
@@ -174,67 +229,71 @@ export default function App() {
         onWheel={onWheel}
         onMouseMove={onMouseMove}
         onMouseDown={(e) => {
-          if (e.target === e.target.getStage()) setSelected(null);
+          if (e.target === e.target.getStage()) setSelected([]);
         }}
         onDragEnd={(e) => {
-          if (e.target === e.target.getStage()) {
-            setView({ ...view, x: e.target.x(), y: e.target.y() });
-          }
+          if (e.target === e.target.getStage()) setView({ ...view, x: e.target.x(), y: e.target.y() });
         }}
         style={{ background: "#f5f5f5" }}
       >
         <Layer>
-          {objs.map((o) => (
-            <Group
-              key={o.id}
-              x={o.x}
-              y={o.y}
-              draggable={!readOnly}
-              onMouseDown={() => setSelected(o.id)}
-              onDragEnd={(e) => {
-                if (e.target !== e.currentTarget) return;
-                move(o.id, e.target.x(), e.target.y());
-              }}
-              onDblClick={() => editText(o)}
-            >
-              {o.type === "ellipse" ? (
-                <Ellipse
-                  x={o.w / 2}
-                  y={o.h / 2}
-                  radiusX={o.w / 2}
-                  radiusY={o.h / 2}
-                  fill="#bde0fe"
-                  stroke={selected === o.id ? "#1971c2" : "#333"}
-                  strokeWidth={selected === o.id ? 3 : 1}
-                />
-              ) : (
-                <Rect
-                  width={o.w}
-                  height={o.h}
-                  fill={o.type === "sticky" ? "#ffe066" : "#caffbf"}
-                  stroke={selected === o.id ? "#1971c2" : "#333"}
-                  strokeWidth={selected === o.id ? 3 : 1}
-                />
-              )}
-              <Text x={8} y={8} width={o.w - 16} text={o.text ?? ""} fontSize={16} fill="#222" />
-              {selected === o.id && !readOnly && (
-                <Rect
-                  x={o.w - 10}
-                  y={o.h - 10}
-                  width={14}
-                  height={14}
-                  fill="#1971c2"
-                  draggable
-                  onDragStart={(e) => { e.cancelBubble = true; }}
-                  onDragMove={(e) => {
-                    e.cancelBubble = true;
-                    resize(o.id, e.target.x() + 10, e.target.y() + 10);
-                  }}
-                  onDragEnd={(e) => { e.cancelBubble = true; }}
-                />
-              )}
-            </Group>
-          ))}
+          {ordered.map((o) => {
+            const sel = selected.includes(o.id);
+            const stroke = sel ? "#1971c2" : "#333";
+            const strokeWidth = sel ? 3 : 1;
+            return (
+              <Group
+                key={o.id}
+                x={o.x}
+                y={o.y}
+                draggable={!readOnly}
+                onMouseDown={(e) => {
+                  if (e.evt.shiftKey) {
+                    setSelected((s) => (s.includes(o.id) ? s.filter((x) => x !== o.id) : [...s, o.id]));
+                  } else if (!sel) {
+                    setSelected([o.id]);
+                  }
+                }}
+                onDragEnd={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  move(o.id, e.target.x(), e.target.y());
+                }}
+                onDblClick={() => editText(o)}
+              >
+                {o.type === "frame" ? (
+                  <>
+                    <Rect width={o.w} height={o.h} fill="rgba(80,120,200,0.08)" stroke={sel ? "#1971c2" : "#7a8cc4"} strokeWidth={strokeWidth} dash={[8, 5]} />
+                    <Text x={4} y={-22} width={o.w} text={o.text ?? ""} fontSize={16} fontStyle="bold" fill="#2b3a67" />
+                  </>
+                ) : (
+                  <>
+                    {o.type === "ellipse" ? (
+                      <Ellipse x={o.w / 2} y={o.h / 2} radiusX={o.w / 2} radiusY={o.h / 2} fill="#bde0fe" stroke={stroke} strokeWidth={strokeWidth} />
+                    ) : (
+                      <Rect width={o.w} height={o.h} fill={o.type === "sticky" ? "#ffe066" : "#caffbf"} stroke={stroke} strokeWidth={strokeWidth} />
+                    )}
+                    <Text x={8} y={8} width={o.w - 16} height={o.h - 16} ellipsis text={o.text ?? ""} fontSize={o.type === "text" ? 13 : 16} fill="#222" />
+                  </>
+                )}
+                {sel && selected.length === 1 && !readOnly && (
+                  <Rect
+                    x={o.w - 10}
+                    y={o.h - 10}
+                    width={14}
+                    height={14}
+                    fill="#1971c2"
+                    draggable
+                    onDragStart={(e) => { e.cancelBubble = true; }}
+                    onDragMove={(e) => {
+                      e.cancelBubble = true;
+                      resize(o.id, e.target.x() + 10, e.target.y() + 10);
+                    }}
+                    onDragEnd={(e) => { e.cancelBubble = true; }}
+                  />
+                )}
+              </Group>
+            );
+          })}
         </Layer>
         <Layer listening={false}>
           {cursors.map((c) => (
