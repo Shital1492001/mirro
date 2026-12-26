@@ -17,6 +17,25 @@ type Obj = {
 type Cursor = { id: number; name: string; color: string; x: number; y: number };
 type Job = { kind: string; status: string; progress: number; error?: string | null };
 type Version = { id: string; label: string; created_at: string; objects: string | number };
+type BoardComment = {
+  id: string;
+  object_id: string;
+  parent_id: string | null;
+  body: string;
+  resolved: boolean;
+  created_at: string;
+  author: string;
+};
+type Notif = {
+  id: string;
+  kind: string;
+  is_read: boolean;
+  created_at: string;
+  board_name: string;
+  body: string;
+  author: string;
+};
+type Member = { id: string; name: string; handle: string; role: string };
 
 const params = new URLSearchParams(location.search);
 const BOARD = params.get("board") ?? "";
@@ -54,6 +73,99 @@ export default function App() {
   const [lastJob, setLastJob] = useState<string | null>(null);
   const [versions, setVersions] = useState<Version[]>([]);
   const [showHistory, setShowHistory] = useState(false);
+  const [comments, setComments] = useState<BoardComment[]>([]);
+  const [notifs, setNotifs] = useState<Notif[]>([]);
+  const [unread, setUnread] = useState(0);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [myRole, setMyRole] = useState("viewer");
+  const [showComments, setShowComments] = useState(false);
+  const [showNotifs, setShowNotifs] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [replyTo, setReplyTo] = useState<string | null>(null);
+
+  const loadComments = async () => {
+    try {
+      const r = await fetch(`${API}/api/boards/${BOARD}/comments`, { headers: authHeaders });
+      if (r.ok) setComments((await r.json()).comments);
+    } catch {}
+  };
+
+  const loadNotifs = async () => {
+    try {
+      const r = await fetch(`${API}/api/notifications`, { headers: authHeaders });
+      if (r.ok) {
+        const d = await r.json();
+        setNotifs(d.notifications);
+        setUnread(d.unread);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const r = await fetch(`${API}/api/boards/${BOARD}/members`, { headers: authHeaders });
+        if (r.ok) {
+          const d = await r.json();
+          setMembers(d.members);
+          setMyRole(d.me.role);
+        }
+      } catch {}
+    })();
+    loadComments();
+    loadNotifs();
+    const t = setInterval(() => {
+      loadComments();
+      loadNotifs();
+    }, 8000);
+    return () => clearInterval(t);
+  }, []);
+
+  const canComment = myRole !== "viewer";
+  const oneSelected =
+    selected.length === 1 && objs.find((o) => o.id === selected[0] && o.type !== "connector")
+      ? selected[0]
+      : null;
+  const visibleComments = oneSelected ? comments.filter((c) => c.object_id === oneSelected) : comments;
+  const rootComments = visibleComments.filter((c) => !c.parent_id);
+  const commentCounts: Record<string, number> = {};
+  comments.forEach((c) => {
+    if (!c.parent_id && !c.resolved) commentCounts[c.object_id] = (commentCounts[c.object_id] ?? 0) + 1;
+  });
+
+  const postComment = async () => {
+    const body = draft.trim();
+    if (!body) return;
+    const r = await fetch(`${API}/api/boards/${BOARD}/comments`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ object_id: oneSelected, body, parent_id: replyTo }),
+    });
+    if (r.ok) {
+      setDraft("");
+      setReplyTo(null);
+      loadComments();
+    }
+  };
+
+  const resolveComment = async (id: string, resolved: boolean) => {
+    await fetch(`${API}/api/boards/${BOARD}/comments/${id}/resolve`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ resolved }),
+    });
+    loadComments();
+  };
+
+  const markRead = async () => {
+    await fetch(`${API}/api/notifications/read`, { method: "POST", headers: authHeaders });
+    loadNotifs();
+  };
+
+  const objLabel = (id: string) => {
+    const o = objs.find((x) => x.id === id);
+    return o ? o.text || o.type : "(deleted object)";
+  };
 
   const loadVersions = async () => {
     const r = await fetch(`${API}/api/boards/${BOARD}/versions`, { headers: authHeaders });
@@ -126,6 +238,8 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (readOnly) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "TEXTAREA" || tag === "INPUT") return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -295,6 +409,11 @@ export default function App() {
         <span>|</span>
         <button disabled={readOnly} onClick={saveVersion}>Save version</button>
         <button onClick={() => { const next = !showHistory; setShowHistory(next); if (next) loadVersions(); }}>History</button>
+        <span>|</span>
+        <button onClick={() => setShowComments((v) => !v)}>
+          Comments ({comments.filter((c) => !c.parent_id && !c.resolved).length})
+        </button>
+        <button onClick={() => setShowNotifs((v) => !v)}>Notifications ({unread})</button>
         {job && (
           <span>
             AI {job.kind}: {job.status}
@@ -317,6 +436,66 @@ export default function App() {
                 {new Date(v.created_at).toLocaleString()} · {v.objects} objects
               </div>
               <button disabled={readOnly} onClick={() => restoreVersion(v)}>Restore</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {showComments && (
+        <div style={{ position: "absolute", top: 44, left: 8, zIndex: 10, width: 320, maxHeight: "75vh", overflowY: "auto", background: "#fff", color: "#222", border: "1px solid #999", borderRadius: 6, padding: 8 }}>
+          <b>{oneSelected ? "Comments on selected shape" : "All comments"}</b>
+          {rootComments.length === 0 && <div style={{ padding: "8px 0" }}>No comments</div>}
+          {rootComments.map((c) => (
+            <div key={c.id} style={{ borderTop: "1px solid #ddd", marginTop: 6, paddingTop: 6, opacity: c.resolved ? 0.5 : 1 }}>
+              {!oneSelected && <div style={{ fontSize: 12, color: "#c2410c" }}>on: {objLabel(c.object_id)}</div>}
+              <div><b>{c.author}</b> <span style={{ fontSize: 12, color: "#666" }}>{new Date(c.created_at).toLocaleString()}</span></div>
+              <div style={{ whiteSpace: "pre-wrap" }}>{c.body}</div>
+              {comments.filter((r) => r.parent_id === c.id).map((r) => (
+                <div key={r.id} style={{ marginLeft: 14, marginTop: 4, borderLeft: "2px solid #ccc", paddingLeft: 6 }}>
+                  <b>{r.author}</b> <span style={{ fontSize: 12, color: "#666" }}>{new Date(r.created_at).toLocaleString()}</span>
+                  <div style={{ whiteSpace: "pre-wrap" }}>{r.body}</div>
+                </div>
+              ))}
+              {canComment && (
+                <div style={{ marginTop: 4 }}>
+                  <button onClick={() => setReplyTo(c.id)}>Reply</button>{" "}
+                  <button onClick={() => resolveComment(c.id, !c.resolved)}>{c.resolved ? "Reopen" : "Resolve"}</button>
+                </div>
+              )}
+            </div>
+          ))}
+          {canComment ? (
+            <div style={{ marginTop: 8, borderTop: "1px solid #999", paddingTop: 8 }}>
+              {replyTo && (
+                <div style={{ fontSize: 12 }}>
+                  Replying to a comment <button onClick={() => setReplyTo(null)}>cancel</button>
+                </div>
+              )}
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                rows={3}
+                style={{ width: "100%", boxSizing: "border-box" }}
+                placeholder={oneSelected || replyTo ? "Write a comment. Mention with @handle" : "Select one shape first"}
+              />
+              <button disabled={!draft.trim() || (!oneSelected && !replyTo)} onClick={postComment}>Send</button>
+            </div>
+          ) : (
+            <div style={{ marginTop: 8 }}>Viewers can read comments but not write.</div>
+          )}
+          <div style={{ fontSize: 12, color: "#555", marginTop: 8 }}>
+            People: {members.map((m) => `@${m.handle}`).join("  ")}
+          </div>
+        </div>
+      )}
+      {showNotifs && (
+        <div style={{ position: "absolute", top: 44, right: 300, zIndex: 10, width: 300, maxHeight: "70vh", overflowY: "auto", background: "#fff", color: "#222", border: "1px solid #999", borderRadius: 6, padding: 8 }}>
+          <b>Notifications</b> <button onClick={markRead}>Mark all read</button>
+          {notifs.length === 0 && <div style={{ padding: "8px 0" }}>Nothing yet</div>}
+          {notifs.map((n) => (
+            <div key={n.id} style={{ borderTop: "1px solid #ddd", marginTop: 6, paddingTop: 6, fontWeight: n.is_read ? 400 : 700 }}>
+              <div>{n.author} {n.kind === "mention" ? "mentioned you" : "replied to you"} on {n.board_name}</div>
+              <div style={{ fontSize: 13, fontWeight: 400 }}>{n.body}</div>
+              <div style={{ fontSize: 12, color: "#666", fontWeight: 400 }}>{new Date(n.created_at).toLocaleString()}</div>
             </div>
           ))}
         </div>
@@ -378,6 +557,9 @@ export default function App() {
                     <Text x={8} y={8} width={o.w - 16} height={o.h - 16} ellipsis text={o.text ?? ""} fontSize={o.type === "text" ? 13 : 16} fill="#222" />
                   </>
                 )}
+                {commentCounts[o.id] ? (
+                  <Text x={o.w - 40} y={-18} text={`💬 ${commentCounts[o.id]}`} fontSize={13} fill="#c2410c" />
+                ) : null}
                 {sel && selected.length === 1 && !readOnly && (
                   <Rect
                     x={o.w - 10}

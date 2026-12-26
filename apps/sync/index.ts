@@ -693,5 +693,129 @@ app.post("/api/boards/:boardId/versions/:versionId/restore", requireAuth, requir
   res.json({ ok: true });
 });
 
+await db.query(`CREATE TABLE IF NOT EXISTS comments (
+  id TEXT PRIMARY KEY,
+  board_id TEXT NOT NULL,
+  object_id TEXT NOT NULL,
+  parent_id TEXT,
+  author_id BIGINT NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  resolved BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)`);
+await db.query("CREATE INDEX IF NOT EXISTS comments_board_idx ON comments (board_id, created_at)");
+
+await db.query(`CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES users(id),
+  board_id TEXT NOT NULL,
+  comment_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  is_read BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)`);
+await db.query("CREATE INDEX IF NOT EXISTS notifications_user_idx ON notifications (user_id, created_at)");
+
+function handleOf(email: string) {
+  return email.split("@")[0].toLowerCase();
+}
+
+app.get("/api/boards/:boardId/members", requireAuth, requireRole("viewer"), async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT u.id, u.name, u.email, m.role FROM board_members m
+     JOIN users u ON u.id = m.user_id WHERE m.board_id = $1 ORDER BY u.name`,
+    [req.params.boardId],
+  );
+  res.json({
+    me: { role: (req as any).role },
+    members: rows.map((r) => ({ id: String(r.id), name: r.name, handle: handleOf(r.email), role: r.role })),
+  });
+});
+
+app.get("/api/boards/:boardId/comments", requireAuth, requireRole("viewer"), async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT c.id, c.object_id, c.parent_id, c.body, c.resolved, c.created_at, u.name AS author
+     FROM comments c JOIN users u ON u.id = c.author_id
+     WHERE c.board_id = $1 ORDER BY c.created_at`,
+    [req.params.boardId],
+  );
+  res.json({ comments: rows });
+});
+
+app.post("/api/boards/:boardId/comments", requireAuth, requireRole("commenter"), async (req, res) => {
+  const boardId = String(req.params.boardId);
+  const userId = (req as any).userId as string;
+  let objectId = String(req.body?.object_id ?? "").trim();
+  const body = String(req.body?.body ?? "").trim().slice(0, 2000);
+  const parentId = req.body?.parent_id ? String(req.body.parent_id) : null;
+  if (!body || (!objectId && !parentId)) {
+    return res.status(400).json({ error: "body and object_id (or parent_id) required" });
+  }
+
+  let parentAuthor: string | null = null;
+  if (parentId) {
+    const { rows } = await db.query("SELECT author_id, object_id FROM comments WHERE id = $1 AND board_id = $2", [
+      parentId, boardId,
+    ]);
+    if (!rows[0]) return res.status(404).json({ error: "parent comment not found" });
+    parentAuthor = String(rows[0].author_id);
+    objectId = rows[0].object_id; // a reply always stays on the same object
+  }
+
+  const id = crypto.randomUUID();
+  await db.query(
+    "INSERT INTO comments (id, board_id, object_id, parent_id, author_id, body) VALUES ($1, $2, $3, $4, $5, $6)",
+    [id, boardId, objectId, parentId, userId, body],
+  );
+
+  // who gets a notification: replied-to author, and anyone @mentioned (board members only)
+  const { rows: members } = await db.query(
+    "SELECT u.id, u.email FROM board_members m JOIN users u ON u.id = m.user_id WHERE m.board_id = $1",
+    [boardId],
+  );
+  const byHandle = new Map<string, string>(members.map((m) => [handleOf(m.email), String(m.id)]));
+  const notify = new Map<string, string>();
+  if (parentAuthor && parentAuthor !== userId) notify.set(parentAuthor, "reply");
+  for (const m of body.matchAll(/@([A-Za-z0-9._-]+)/g)) {
+    const uid = byHandle.get(m[1].replace(/[._-]+$/, "").toLowerCase());
+    if (uid && uid !== userId) notify.set(uid, "mention");
+  }
+  for (const [uid, kind] of notify) {
+    await db.query(
+      "INSERT INTO notifications (id, user_id, board_id, comment_id, kind) VALUES ($1, $2, $3, $4, $5)",
+      [crypto.randomUUID(), uid, boardId, id, kind],
+    );
+  }
+  res.json({ id });
+});
+
+app.post("/api/boards/:boardId/comments/:commentId/resolve", requireAuth, requireRole("commenter"), async (req, res) => {
+  const resolved = req.body?.resolved !== false;
+  const r = await db.query("UPDATE comments SET resolved = $3 WHERE id = $1 AND board_id = $2", [
+    req.params.commentId, req.params.boardId, resolved,
+  ]);
+  if (!r.rowCount) return res.status(404).json({ error: "comment not found" });
+  res.json({ ok: true });
+});
+
+app.get("/api/notifications", requireAuth, async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT n.id, n.kind, n.is_read, n.created_at, n.board_id, b.name AS board_name,
+            c.body, c.object_id, u.name AS author
+     FROM notifications n
+     JOIN comments c ON c.id = n.comment_id
+     JOIN users u ON u.id = c.author_id
+     JOIN boards b ON b.id = n.board_id
+     WHERE n.user_id = $1 ORDER BY n.created_at DESC LIMIT 50`,
+    [(req as any).userId],
+  );
+  res.json({ notifications: rows, unread: rows.filter((r) => !r.is_read).length });
+});
+
+app.post("/api/notifications/read", requireAuth, async (req, res) => {
+  await db.query("UPDATE notifications SET is_read = true WHERE user_id = $1", [(req as any).userId]);
+  res.json({ ok: true });
+});
+
 const port = Number(process.env.PORT) || 1234;
 app.listen(port, () => console.log(`Server running on port ${port}`));
