@@ -16,6 +16,7 @@ type Obj = {
 };
 type Cursor = { id: number; name: string; color: string; x: number; y: number };
 type Job = { kind: string; status: string; progress: number; error?: string | null };
+type Version = { id: string; label: string; created_at: string; objects: string | number };
 
 const params = new URLSearchParams(location.search);
 const BOARD = params.get("board") ?? "";
@@ -51,6 +52,31 @@ export default function App() {
   const [size, setSize] = useState({ w: innerWidth, h: innerHeight - 40 });
   const [job, setJob] = useState<Job | null>(null);
   const [lastJob, setLastJob] = useState<string | null>(null);
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const loadVersions = async () => {
+    const r = await fetch(`${API}/api/boards/${BOARD}/versions`, { headers: authHeaders });
+    if (r.ok) setVersions((await r.json()).versions);
+  };
+
+  const saveVersion = async () => {
+    const label = window.prompt("Version name", "Manual save");
+    if (label === null) return;
+    await fetch(`${API}/api/boards/${BOARD}/versions`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ label }),
+    });
+    if (showHistory) loadVersions();
+  };
+
+  const restoreVersion = async (v: Version) => {
+    if (!window.confirm(`Restore "${v.label}"? The current state is saved as a version first.`)) return;
+    await fetch(`${API}/api/boards/${BOARD}/versions/${v.id}/restore`, { method: "POST", headers: authHeaders });
+    setSelected([]);
+    loadVersions();
+  };
 
   useEffect(() => {
     const provider = new HocuspocusProvider({
@@ -253,7 +279,7 @@ export default function App() {
 
   return (
     <div>
-      <div style={{ height: 40, display: "flex", gap: 8, alignItems: "center", padding: "0 8px", overflowX: "auto", whiteSpace: "nowrap" }}>
+          <div style={{ position: "relative" }}>
         <button disabled={readOnly} onClick={() => add("sticky")}>Sticky</button>
         <button disabled={readOnly} onClick={() => add("rect")}>Rectangle</button>
         <button disabled={readOnly} onClick={() => add("ellipse")}>Ellipse</button>
@@ -266,6 +292,9 @@ export default function App() {
         <button disabled={readOnly || busy} onClick={() => runAi("cluster")}>AI: Cluster selected</button>
         <button disabled={readOnly || busy} onClick={() => runAi("diagram")}>AI: Diagram</button>
         <button disabled={readOnly || !lastJob} onClick={undoAi}>Undo AI</button>
+        <span>|</span>
+        <button disabled={readOnly} onClick={saveVersion}>Save version</button>
+        <button onClick={() => { const next = !showHistory; setShowHistory(next); if (next) loadVersions(); }}>History</button>
         {job && (
           <span>
             AI {job.kind}: {job.status}
@@ -277,6 +306,21 @@ export default function App() {
           {status} · {objs.length} objects · {readOnly ? "read-only" : "can edit"}
         </span>
       </div>
+      {showHistory && (
+        <div style={{ position: "absolute", top: 44, right: 8, zIndex: 10, width: 280, maxHeight: "70vh", overflowY: "auto", background: "#fff", color: "#222", border: "1px solid #999", borderRadius: 6, padding: 8 }}>
+          <b>Version history</b>
+          {versions.length === 0 && <div style={{ padding: "8px 0" }}>No versions yet</div>}
+          {versions.map((v) => (
+            <div key={v.id} style={{ borderTop: "1px solid #ddd", marginTop: 6, paddingTop: 6 }}>
+              <div>{v.label}</div>
+              <div style={{ fontSize: 12, color: "#666" }}>
+                {new Date(v.created_at).toLocaleString()} · {v.objects} objects
+              </div>
+              <button disabled={readOnly} onClick={() => restoreVersion(v)}>Restore</button>
+            </div>
+          ))}
+        </div>
+      )}
       <Stage
         width={size.w}
         height={size.h}

@@ -570,5 +570,128 @@ app.post("/api/boards/:boardId/ai/diagram", requireAuth, requireRole("editor"), 
   });
 });
 
+await db.query(`CREATE TABLE IF NOT EXISTS board_versions (
+  id TEXT PRIMARY KEY,
+  board_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  objects JSONB NOT NULL
+)`);
+await db.query("CREATE INDEX IF NOT EXISTS board_updates_board_idx ON board_updates (board_id, id)");
+
+async function snapshotObjects(boardId: string) {
+  return withObjects(boardId, (objects) => {
+    const out: Record<string, unknown> = {};
+    objects.forEach((o, id) => {
+      out[id] = o.toJSON();
+    });
+    return out;
+  });
+}
+
+async function saveVersion(boardId: string, label: string) {
+  const id = crypto.randomUUID();
+  const objects = await snapshotObjects(boardId);
+  await db.query("INSERT INTO board_versions (id, board_id, label, objects) VALUES ($1, $2, $3, $4)", [
+    id, boardId, label, JSON.stringify(objects),
+  ]);
+  await db.query(
+    `DELETE FROM board_versions WHERE board_id = $1 AND id NOT IN
+       (SELECT id FROM board_versions WHERE board_id = $1 ORDER BY created_at DESC LIMIT 50)`,
+    [boardId],
+  );
+  return { id, objects: Object.keys(objects).length };
+}
+
+// merge all stored updates of a board into one row
+async function compactBoard(boardId: string): Promise<{ merged: number }> {
+  const client = await db.connect();
+  try {
+    const { rows: m } = await client.query("SELECT max(id) AS max FROM board_updates WHERE board_id = $1", [boardId]);
+    const maxId = m[0]?.max;
+    if (!maxId) return { merged: 0 };
+    const { rows } = await client.query(
+      "SELECT data FROM board_updates WHERE board_id = $1 AND id <= $2 ORDER BY id",
+      [boardId, maxId],
+    );
+    if (rows.length < 2) return { merged: 0 };
+    const doc = new Y.Doc();
+    for (const r of rows) Y.applyUpdate(doc, r.data);
+    const merged = Y.encodeStateAsUpdate(doc);
+    await client.query("BEGIN");
+    await client.query("DELETE FROM board_updates WHERE board_id = $1 AND id <= $2", [boardId, maxId]);
+    await client.query("INSERT INTO board_updates (board_id, data) VALUES ($1, $2)", [boardId, Buffer.from(merged)]);
+    await client.query("COMMIT");
+    return { merged: rows.length };
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+setInterval(async () => {
+  try {
+    const { rows } = await db.query(
+      "SELECT board_id FROM board_updates GROUP BY board_id HAVING count(*) > 200",
+    );
+    for (const r of rows) {
+      const { merged } = await compactBoard(r.board_id);
+      if (merged > 0) await saveVersion(r.board_id, "Auto (after compaction)");
+    }
+  } catch (e) {
+    console.error("compaction failed", e);
+  }
+}, 5 * 60 * 1000);
+
+app.post("/api/boards/:boardId/compact", requireAuth, requireRole("owner"), async (req, res) => {
+  res.json(await compactBoard(String(req.params.boardId)));
+});
+
+app.post("/api/boards/:boardId/versions", requireAuth, requireRole("editor"), async (req, res) => {
+  const label = String(req.body?.label ?? "Manual save").slice(0, 80);
+  res.json(await saveVersion(String(req.params.boardId), label));
+});
+
+app.get("/api/boards/:boardId/versions", requireAuth, requireRole("viewer"), async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT v.id, v.label, v.created_at,
+            (SELECT count(*) FROM jsonb_object_keys(v.objects)) AS objects
+     FROM board_versions v WHERE v.board_id = $1 ORDER BY v.created_at DESC LIMIT 50`,
+    [req.params.boardId],
+  );
+  res.json({ versions: rows });
+});
+
+app.post("/api/boards/:boardId/versions/:versionId/restore", requireAuth, requireRole("editor"), async (req, res) => {
+  const boardId = String(req.params.boardId);
+  const { rows } = await db.query("SELECT objects FROM board_versions WHERE id = $1 AND board_id = $2", [
+    req.params.versionId, boardId,
+  ]);
+  if (!rows[0]) return res.status(404).json({ error: "version not found" });
+  const target: Record<string, Record<string, unknown>> = rows[0].objects;
+
+  await saveVersion(boardId, "Before restore"); // so a restore can itself be undone
+
+  await withObjects(boardId, (objects) => {
+    const gone: string[] = [];
+    objects.forEach((_o, id) => {
+      if (!(id in target)) gone.push(id);
+    });
+    gone.forEach((id) => objects.delete(id));
+    for (const [id, fields] of Object.entries(target)) {
+      let o = objects.get(id);
+      if (!o) {
+        o = new Y.Map<unknown>();
+        objects.set(id, o);
+      }
+      for (const k of Array.from(o.keys())) if (!(k in fields)) o.delete(k);
+      for (const [k, v] of Object.entries(fields)) if (o.get(k) !== v) o.set(k, v);
+    }
+  });
+  res.json({ ok: true });
+});
+
 const port = Number(process.env.PORT) || 1234;
 app.listen(port, () => console.log(`Server running on port ${port}`));
