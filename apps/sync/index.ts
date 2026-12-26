@@ -41,6 +41,7 @@ await db.query(`CREATE TABLE IF NOT EXISTS board_members (
 
 const JWT_SECRET = process.env.JWT_SECRET!;
 
+const pendingWrites = new Map<string, Set<Promise<unknown>>>();
 const hocuspocus = new Hocuspocus({
 async onAuthenticate({ token, documentName, connectionConfig }) {
     const userId = userIdFromToken(token);
@@ -51,7 +52,9 @@ async onAuthenticate({ token, documentName, connectionConfig }) {
     return { userId, role };
   },
 
-  async onLoadDocument({ documentName, document }) {
+   async onLoadDocument({ documentName, document }) {
+    const waiting = pendingWrites.get(documentName);
+    if (waiting) await Promise.allSettled([...waiting]);
     const { rows } = await db.query(
       "SELECT data FROM board_updates WHERE board_id = $1 ORDER BY id",
       [documentName],
@@ -60,10 +63,22 @@ async onAuthenticate({ token, documentName, connectionConfig }) {
   },
 
   async onChange({ documentName, update }) {
-    await db.query(
-      "INSERT INTO board_updates (board_id, data) VALUES ($1, $2)",
-      [documentName, Buffer.from(update)],
-    );
+    const write = db.query("INSERT INTO board_updates (board_id, data) VALUES ($1, $2)", [
+      documentName,
+      Buffer.from(update),
+    ]);
+    let set = pendingWrites.get(documentName);
+    if (!set) {
+      set = new Set();
+      pendingWrites.set(documentName, set);
+    }
+    set.add(write);
+    try {
+      await write;
+    } finally {
+      set.delete(write);
+      if (set.size === 0 && pendingWrites.get(documentName) === set) pendingWrites.delete(documentName);
+    }
   },
 });
 
@@ -88,14 +103,20 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+const roleCache = new Map<string, { role: Role; at: number }>();
+
 async function getRole(boardId: string, userId: string): Promise<Role | null> {
+  const key = `${boardId}:${userId}`;
+  const hit = roleCache.get(key);
+  if (hit && Date.now() - hit.at < 10_000) return hit.role;
   const { rows } = await db.query(
     "SELECT role FROM board_members WHERE board_id = $1 AND user_id = $2",
     [boardId, userId],
   );
-  return rows[0]?.role ?? null;
+  const role: Role | null = rows[0]?.role ?? null;
+  if (role) roleCache.set(key, { role, at: Date.now() });
+  return role;
 }
-
 function requireRole(min: Role) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const role = await getRole(String(req.params.boardId), (req as any).userId);
@@ -109,7 +130,7 @@ function requireRole(min: Role) {
 
 const { app } = expressWs(express());
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "5mb" }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true });
@@ -180,22 +201,43 @@ app.ws("/collab", (ws, req) => {
 
 const OBJECT_TYPES = ["sticky", "rect", "ellipse", "text", "connector", "frame"];
 
+const directConns = new Map<string, { conn: Promise<any>; last: number }>();
+
+function getDirectConn(boardId: string) {
+  let e = directConns.get(boardId);
+  if (!e) {
+    const conn = hocuspocus.openDirectConnection(boardId, {});
+    conn.catch(() => directConns.delete(boardId));
+    e = { conn, last: Date.now() };
+    directConns.set(boardId, e);
+  }
+  e.last = Date.now();
+  return e.conn;
+}
+
+// close board connections that nobody used for 60 seconds
+setInterval(async () => {
+  for (const [id, e] of directConns) {
+    if (Date.now() - e.last > 60_000) {
+      directConns.delete(id);
+      try {
+        await (await e.conn).disconnect();
+      } catch {}
+    }
+  }
+}, 15_000);
+
 async function withObjects<T>(
   boardId: string,
   fn: (objects: Y.Map<Y.Map<unknown>>) => T,
 ): Promise<T> {
-  const conn = await hocuspocus.openDirectConnection(boardId, {});
-  try {
-    let result!: T;
-    await conn.transact((doc) => {
-      result = fn(doc.getMap("objects") as Y.Map<Y.Map<unknown>>);
-    });
-    return result;
-  } finally {
-    await conn.disconnect();
-  }
+  const conn = await getDirectConn(boardId);
+  let result!: T;
+  await conn.transact((doc: Y.Doc) => {
+    result = fn(doc.getMap("objects") as Y.Map<Y.Map<unknown>>);
+  });
+  return result;
 }
-
 app.get("/api/boards/:boardId/objects", requireAuth, requireRole("viewer"), async (req, res) => {
   const list = await withObjects(String(req.params.boardId), (objects) => {
     const out: unknown[] = [];
@@ -815,6 +857,21 @@ app.get("/api/notifications", requireAuth, async (req, res) => {
 app.post("/api/notifications/read", requireAuth, async (req, res) => {
   await db.query("UPDATE notifications SET is_read = true WHERE user_id = $1", [(req as any).userId]);
   res.json({ ok: true });
+});
+
+app.post("/api/boards/:boardId/objects/bulk", requireAuth, requireRole("editor"), async (req, res) => {
+  const items: any[] = Array.isArray(req.body?.objects) ? req.body.objects.slice(0, 5000) : [];
+  let count = 0;
+  await withObjects(String(req.params.boardId), (objects) => {
+    for (const body of items) {
+      if (!OBJECT_TYPES.includes(body?.type)) continue;
+      const obj = new Y.Map<unknown>();
+      for (const [k, v] of Object.entries(body)) if (k !== "id") obj.set(k, v);
+      objects.set(crypto.randomUUID(), obj);
+      count++;
+    }
+  });
+  res.json({ count });
 });
 
 const port = Number(process.env.PORT) || 1234;

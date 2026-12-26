@@ -6,7 +6,9 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "tsx --env-file=.env index.ts",
-    "start:prod": "tsx index.ts"
+    "start:prod": "tsx index.ts",
+    "seed": "node test/seed.mjs",
+    "test:concurrency": "node test/concurrency.mjs"
   },
   "repository": {
     "type": "git",

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import { Stage, Layer, Rect, Ellipse, Text, Group, Circle, Arrow } from "react-konva";
+import { IndexeddbPersistence } from "y-indexeddb";
 
 type Obj = {
   id: string;
@@ -71,6 +72,8 @@ export default function App() {
   const [size, setSize] = useState({ w: innerWidth, h: innerHeight - 40 });
   const [job, setJob] = useState<Job | null>(null);
   const [lastJob, setLastJob] = useState<string | null>(null);
+  const [loadMs, setLoadMs] = useState<number | null>(null);
+  const firstLoad = useRef(false);
   const [versions, setVersions] = useState<Version[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [comments, setComments] = useState<BoardComment[]>([]);
@@ -191,6 +194,7 @@ export default function App() {
   };
 
   useEffect(() => {
+    const t0 = performance.now();
     const provider = new HocuspocusProvider({
       url: SYNC_URL,
       name: BOARD,
@@ -200,16 +204,23 @@ export default function App() {
       onAuthenticated: (d: any) => setReadOnly((d.authorizedScope ?? d.scope) === "readonly"),
     });
     providerRef.current = provider;
+    const idb = new IndexeddbPersistence(`mirro:${BOARD}`, doc);
     undoRef.current = new Y.UndoManager(objectsMap);
 
+        let raf = 0;
     const sync = () => {
-      const list: Obj[] = [];
-      objectsMap.forEach((m, id) => list.push({ id, ...(m.toJSON() as Omit<Obj, "id">) }));
-      setObjs(list);
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const list: Obj[] = [];
+        objectsMap.forEach((m, id) => list.push({ id, ...(m.toJSON() as Omit<Obj, "id">) }));
+        setObjs(list);
+        if (!firstLoad.current && list.length > 0) {
+          firstLoad.current = true;
+          setLoadMs(Math.round(performance.now() - t0));        }
+      });
     };
     objectsMap.observeDeep(sync);
     sync();
-
     const aw: any = provider.awareness;
     if (aw) {
       aw.setLocalStateField("user", {
@@ -231,6 +242,8 @@ export default function App() {
       objectsMap.unobserveDeep(sync);
       removeEventListener("resize", onResize);
       undoRef.current?.destroy();
+      cancelAnimationFrame(raf);
+      idb.destroy();
       provider.destroy();
     };
   }, []);
@@ -384,11 +397,24 @@ export default function App() {
     if (p) providerRef.current?.setAwarenessField("cursor", { x: p.x, y: p.y });
   };
 
-  const byId = new Map(objs.map((o) => [o.id, o]));
-  const connectors = objs.filter((o) => o.type === "connector");
+   const byId = new Map(objs.map((o) => [o.id, o]));
+  const margin = 200;
+  const vx0 = -view.x / view.scale - margin;
+  const vy0 = -view.y / view.scale - margin;
+  const vx1 = (size.w - view.x) / view.scale + margin;
+  const vy1 = (size.h - view.y) / view.scale + margin;
+  const isVisible = (o: Obj) =>
+    selected.includes(o.id) || (o.x + o.w >= vx0 && o.x <= vx1 && o.y + o.h >= vy0 && o.y <= vy1);
+  const connectors = objs.filter((o) => {
+    if (o.type !== "connector") return false;
+    const a = byId.get(o.from ?? "");
+    const b = byId.get(o.to ?? "");
+    return !!a && !!b && (isVisible(a) || isVisible(b));
+  });
   const shapes = objs
-    .filter((o) => o.type !== "connector")
+    .filter((o) => o.type !== "connector" && isVisible(o))
     .sort((a, b) => (a.type === "frame" ? 0 : 1) - (b.type === "frame" ? 0 : 1));
+  const showText = view.scale > 0.35;
   const busy = job?.status === "queued" || job?.status === "running";
 
   return (
@@ -423,6 +449,7 @@ export default function App() {
         )}
         <span>
           {status} · {objs.length} objects · {readOnly ? "read-only" : "can edit"}
+	  {loadMs !== null ? ` · loaded in ${loadMs} ms` : ""}
         </span>
       </div>
       {showHistory && (
@@ -536,6 +563,10 @@ export default function App() {
                     setSelected([o.id]);
                   }
                 }}
+
+                onDragMove={(e) => {
+          if (e.target === e.target.getStage()) setView((v) => ({ ...v, x: e.target.x(), y: e.target.y() }));
+        }}
                 onDragEnd={(e) => {
                   if (e.target !== e.currentTarget) return;
                   move(o.id, e.target.x(), e.target.y());
@@ -554,7 +585,9 @@ export default function App() {
                     ) : (
                       <Rect width={o.w} height={o.h} fill={o.type === "sticky" ? "#ffe066" : "#caffbf"} stroke={stroke} strokeWidth={strokeWidth} />
                     )}
-                    <Text x={8} y={8} width={o.w - 16} height={o.h - 16} ellipsis text={o.text ?? ""} fontSize={o.type === "text" ? 13 : 16} fill="#222" />
+                                        {showText && (
+                      <Text x={8} y={8} width={o.w - 16} height={o.h - 16} ellipsis text={o.text ?? ""} fontSize={o.type === "text" ? 13 : 16} fill="#222" />
+                    )}
                   </>
                 )}
                 {commentCounts[o.id] ? (
